@@ -9,7 +9,7 @@ const SLIP_CATS = [['primary_job','Primary job'],['freelance','Freelance'],['sid
 const PF = [['base_salary','Base salary'],['allowances','Allowances'],['bonus_expected','Expected bonus'],['tax_rate','Tax %'],['pension_rate','Pension / PF %'],['insurance_deduction','Insurance'],['other_deductions','Other deductions'],['overtime_hours','Overtime hours'],['standard_hours_per_week','Std hours / week'],['overtime_rate_multiplier','Overtime multiplier']];
 const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const iso = d => d.toISOString().slice(0, 10);
+const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;   // local calendar day
 const num = v => { const n = parseFloat(v); return isFinite(n) ? n : 0; };
 const same = (a, b) => String(a) === String(b);
 
@@ -43,6 +43,8 @@ const ICONS = {
   'target': '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
   'edit': '<path d="M21.17 6.81a1 1 0 0 0-3.99-3.99L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/>',
   'help': '<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><path d="M12 17h.01"/>',
+  'flame': '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+  'clipboard': '<rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M12 11h4M12 16h4M8 11h.01M8 16h.01"/>',
   'chevron-down': '<path d="m6 9 6 6 6-6"/>',
   'lock': '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   'eye': '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
@@ -89,6 +91,25 @@ const monthTotal = (m, kind) => sum(S.tx.filter(t => t.kind === kind && ym(t.dat
 const slipIncome = m => sum(S.payslips.filter(p => ym(p.pay_date) === m), p => p.net);
 const monthIncome = m => slipIncome(m) + monthTotal(m, 'income');   // only what the user has logged: pay slips + extra income
 const cashBalance = () => S.cash + sum(S.payslips, p => p.net) + sum(S.tx.filter(t => t.kind === 'income'), t => t.amount) - sum(S.tx.filter(t => t.kind === 'expense'), t => t.amount);
+const daysBetween = (a, b) => Math.round((new Date(b + 'T12:00:00') - new Date(a + 'T12:00:00')) / 864e5);
+const addDaysISO = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return iso(d); };
+function streakInfo() {   // days since the last logged expense, and the longest gap on record
+  const today = iso(new Date());
+  const dates = [...new Set(S.tx.filter(t => t.kind === 'expense' && t.date <= today).map(t => t.date))].sort();
+  if (!dates.length) return null;
+  const cur = daysBetween(dates[dates.length - 1], today);
+  let best = cur; for (let i = 1; i < dates.length; i++) best = Math.max(best, daysBetween(dates[i - 1], dates[i]) - 1);
+  return {cur, best};
+}
+function weekCompare() {   // last 7 days vs the 7 days before, by category
+  const e1 = iso(new Date()), s1 = addDaysISO(-6), e0 = addDaysISO(-7), s0 = addDaysISO(-13), a = {}, b = {};
+  S.tx.filter(t => t.kind === 'expense').forEach(t => { if (t.date >= s1 && t.date <= e1) a[t.cat] = (a[t.cat] || 0) + t.amount; else if (t.date >= s0 && t.date <= e0) b[t.cat] = (b[t.cat] || 0) + t.amount; });
+  return [...new Set([...Object.keys(a), ...Object.keys(b)])].map(c => ({cat: c, cur: a[c] || 0, prev: b[c] || 0})).sort((x, y) => Math.max(y.cur, y.prev) - Math.max(x.cur, x.prev)).slice(0, 6);
+}
+function challengeSpent(c) {
+  const now = new Date(), start = c.period === 'month' ? iso(new Date(now.getFullYear(), now.getMonth(), 1)) : addDaysISO(-((now.getDay() + 6) % 7)), end = iso(now);   // weeks start on Monday
+  return sum(S.tx.filter(t => t.kind === 'expense' && t.date >= start && t.date <= end && (c.category === 'All' || t.cat === c.category)), t => t.amount);
+}
 const customCats = () => S.categories || [];
 const allCats = () => [...Object.keys(CATS), ...customCats().map(c => c.name)];
 const bucketOf = c => CATS[c] || (customCats().find(x => x.name === c) || {}).bucket || 'wants';
@@ -210,7 +231,7 @@ pages.dashboard = () => {
   <div class="grid g21" style="margin-top:16px">
     <div class="card"><h3>10-year growth outlook <a href="#/growth">Open planner →</a></h3>${(p.cur || sip) ? lineChart(proj.map(x => 'Y' + x.y), [{name: 'Projected value', color: '#6366f1', pts: proj.map(x => x.v)}, {name: 'Money invested', color: '#f59e0b', pts: proj.map(x => x.inv), dash: 1}]) : emptyBox('trending-up', 'Nothing to project yet', 'Add an investment or a monthly SIP and your 10-year outlook will appear here.', '#/invest?add=1', 'Add an investment')}</div>
     <div class="stack">
-      <div class="card"><h3>Smart insights</h3>${tips.map(t => `<div class="tip"><span style="color:${TIPC[t[0]] || 'var(--pri)'}">${ic(t[0])}</span><span>${t[1]}</span></div>`).join('')}</div>
+      <div class="card"><h3>Smart insights</h3>${tips.map(t => `<div class="tip"><span style="color:${TIPC[t[0]] || 'var(--pri)'}">${ic(t[0])}</span><span>${t[1]}</span></div>`).join('')}${S.ai_coach ? coachBox() : ''}</div>
       <div class="card"><h3>Goals <a href="#/growth">Edit →</a></h3>${S.goals.map(g => `<div style="margin-bottom:10px"><div class="row"><span>${esc(g.name)}</span><span class="mut">${Math.min(100, pct1(g.saved, g.target))}% · ${fmt(g.saved, 1)}</span></div>${bar(g.saved, g.target)}</div>`).join('') || '<div class="empty">No goals</div>'}</div>
     </div>
   </div>
@@ -320,16 +341,83 @@ function parseBulk(f) {
   });
   return items;
 }
+// ---------- Smart Import: paste bank / UPI SMS, review, save ----------
+const sampleSms = () => {
+  const p = n => String(n).padStart(2, '0'), f = d => `${p(d.getDate())}-${p(d.getMonth() + 1)}-${String(d.getFullYear()).slice(2)}`, back = n => { const d = new Date(); d.setDate(d.getDate() - n); return d; };
+  return [`Rs 450.00 debited from A/c XX1234 on ${f(back(0))} to VPA swiggy@okaxis. UPI Ref No 534512345601. Avl Bal Rs 24,310.00`,
+    `ICICI Bank Acct XX123 debited for Rs 1,250.00 on ${f(back(1))}; BIGBASKET credited. UPI:534512345602.`,
+    `Sent Rs.320.00\nFrom HDFC Bank A/C *1234\nTo UBER INDIA\nOn ${f(back(1)).replace(/-/g, '/')}\nRef 534512345603`,
+    `Rs 25000.00 credited to A/c XX1234 on ${f(back(2))} by ACME PAYMENTS. UPI Ref 534512345604`,
+    'Your OTP is 482910. Do not share it with anyone.'].join('\n\n');
+};
+function importCard() {
+  return `<form class="card" id="impform" data-form="importsave"><h3>Smart import <span class="pill">no typing needed</span></h3>
+    <div class="mut" style="font-size:13px;margin-bottom:10px;line-height:1.5">Paste your bank or UPI SMS messages (one per paragraph). FinFlow finds the amount, date, who you paid and a category, and you save the ones you want with one click.</div>
+    <textarea id="imptext" rows="5" placeholder="Rs 450.00 debited from A/c XX1234 on 12-12-25 to VPA swiggy@okaxis. UPI Ref No 534512345601..." style="background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;width:100%"></textarea>
+    <div class="row" style="justify-content:flex-start;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn primary" data-act="importparse">${ic('clipboard')} Detect transactions</button><button type="button" class="btn" data-act="importsample">Try a sample</button>
+      <span class="mut" style="font-size:12px">${ic('lock')} Read once to find transactions. The text is not stored.</span></div>
+    <div id="impout" style="margin-top:14px"></div></form>`;
+}
+function renderImport(res) {
+  const {items, skipped} = res, out = $('#impout');
+  const skip = skipped.length ? `<div class="mut" style="font-size:13px;margin-top:8px">${skipped.length} message${skipped.length > 1 ? 's' : ''} skipped: ${[...new Set(skipped.map(s => s.reason))].map(esc).join('; ')}.</div>` : '';
+  if (!items.length) { out.innerHTML = `<div class="tip"><span>${ic('info')}</span><span>No transactions found. Paste the full SMS text, with a blank line between messages.</span></div>${skip}`; return; }
+  const rows = items.map(t => `<div class="irow${t.duplicate ? ' dup' : ''}">
+      <input type="checkbox" name="pick" ${t.duplicate ? '' : 'checked'} aria-label="Include this transaction">
+      <input name="t" type="date" value="${esc(t.date)}" ${t.date_guessed ? 'class="guess" title="No date found in the message, so today is used"' : ''}>
+      <input name="d" value="${esc(t.desc)}" maxlength="120" aria-label="Description">
+      <select name="c" data-cat aria-label="Category">${catOptions(t.cat)}</select>
+      <input name="a" type="number" min="0.01" step="any" value="${t.amount}" aria-label="Amount">
+      <select name="k" aria-label="Type"><option value="expense" ${t.kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${t.kind === 'income' ? 'selected' : ''}>Extra income</option></select></div>
+      ${t.duplicate ? '<div class="mut irow-note">Looks like one you already added (same date and amount), so it is unticked.</div>' : ''}${t.date_guessed ? '<div class="mut irow-note">No date found in this message. Today is used; change it if needed.</div>' : ''}`).join('');
+  out.innerHTML = `<div class="irow ihead"><span></span><span>Date</span><span>Description</span><span>Category</span><span>Amount</span><span>Type</span></div>${rows}${skip}
+    <div class="row" style="justify-content:flex-start;margin-top:14px;flex-wrap:wrap"><button class="btn primary">Save selected</button><button type="button" class="btn" data-act="importall">Select all / none</button><span class="mut" style="font-size:13px">${items.length} found${items.some(t => t.duplicate) ? ', duplicates unticked' : ''}</span></div>`;
+}
+function insightsCards() {
+  const st = streakInfo(), wk = weekCompare();
+  const streak = st ? `<div class="kpi"><div class="l">Days since your last logged expense</div><div class="v" style="display:flex;align-items:center;gap:10px"><span style="color:#f59e0b">${ic('flame')}</span>${st.cur} ${st.cur === 1 ? 'day' : 'days'}</div>
+      <div class="s mut">${st.cur === 0 ? 'You spent today, so the streak starts again tomorrow.' : 'Keep it going. Every day without spending adds one.'}</div><div style="margin-top:12px">${bar(st.cur, Math.max(st.best, 1), 'ok')}</div><div class="mut" style="font-size:13px;margin-top:6px">Best on record: ${st.best} ${st.best === 1 ? 'day' : 'days'}. Based on the expenses you log.</div></div>`
+    : emptyBox('flame', 'Start your no-spend streak', 'Log your expenses and FinFlow counts the days since your last purchase.');
+  const arrow = c => !c.prev ? '<span class="down">new</span>' : c.cur === c.prev ? '<span class="mut">same</span>' : `<span class="${c.cur > c.prev ? 'down' : 'up'}">${c.cur > c.prev ? '▲' : '▼'} ${Math.abs(Math.round((c.cur / c.prev - 1) * 100))}%</span>`;
+  const week = wk.length ? `<div class="tbl"><table><tr><th>Category</th><th>Last 7 days</th><th>Before that</th><th>Change</th></tr>${wk.map(c => `<tr><td>${esc(c.cat)}</td><td>${fmt(c.cur)}</td><td class="mut">${fmt(c.prev)}</td><td>${arrow(c)}</td></tr>`).join('')}</table></div>`
+    : emptyBox('arrows', 'Nothing to compare yet', 'Log expenses across two weeks to see what changed.');
+  return `<div class="grid g2" style="margin-top:16px"><div class="card"><h3>No-spend streak</h3>${streak}</div><div class="card"><h3>This week vs last week</h3>${week}</div></div>`;
+}
+function challengesCard() {
+  const list = S.challenges || [];
+  const items = list.map(c => {
+    const spent = challengeSpent(c), p = c.limit ? spent / c.limit * 100 : 0, cls = p > 100 ? 'bad' : p >= 80 ? 'warn' : 'ok';
+    return `<div class="goal"><div class="row"><b>${esc(c.name)} <span class="pill">${c.category === 'All' ? 'All spending' : esc(c.category)} · per ${c.period}</span></b>
+      <span class="gactions">${editBtn('challenge', c.id)} <button type="button" class="btn sm danger" data-act="delch" data-id="${c.id}" title="Delete" aria-label="Delete">${ic('x')}</button></span></div>
+      <div class="gmeta">${fmt(spent)} of ${fmt(c.limit)} · ${p > 100 ? `<span class="down">${fmt(spent - c.limit)} over the limit</span>` : `${fmt(c.limit - spent)} left`}</div>${bar(spent, c.limit, cls)}</div>`;
+  }).join('');
+  return `<form class="card" data-form="challenge" style="margin-top:16px"><h3>Spending challenges <span class="pill">stay under a limit</span></h3>
+    <div class="stack">${items || '<div class="mut" style="font-size:13px">No challenges yet. Set a limit, for example "Dining under 3,000 this month", and track it live.</div>'}</div>
+    <div class="form" style="margin-top:14px"><label class="lbl">Name (optional)<input name="name" maxlength="60" placeholder="e.g. Eat out less"></label>
+      <label class="lbl">Category<select name="category"><option value="All">All spending</option>${catOptions(null, false)}</select></label>
+      <label class="lbl">Limit<input name="limit" type="number" min="1" step="any" required placeholder="e.g. 3000"></label>
+      <label class="lbl">Period<select name="period"><option value="month">Per month</option><option value="week">Per week (Mon to Sun)</option></select></label>
+      <button class="btn primary">Start challenge</button></div></form>`;
+}
+function coachBox() {
+  return `<div class="coach"><div class="row" style="justify-content:flex-start;gap:8px;flex-wrap:wrap"><input id="coachq" maxlength="300" placeholder="Ask your coach (optional), e.g. how can I cut dining costs?" style="flex:1;min-width:180px">
+    <button type="button" class="btn primary sm" data-act="askcoach">${ic('sparkles')} Ask AI coach</button></div>
+    <div class="mut" style="font-size:12px;margin-top:6px">${ic('lock')} Sends only totals by category, income and goal progress. Never individual transactions or notes.</div><div id="coachout" class="coachout"></div></div>`;
+}
+
 let spendFilter = 'All';
 pages.spending = () => {
   const ms = lastMonths(6), cm = monthTotal(curYM, 'expense'), cats = {};
   S.tx.filter(t => t.kind === 'expense' && ym(t.date) === curYM).forEach(t => cats[t.cat] = (cats[t.cat] || 0) + t.amount);
   const list = S.tx.filter(t => spendFilter === 'All' || t.cat === spendFilter).slice(0, 60);
   return `
-  <div class="grid g21">
+  ${importCard()}
+  <div class="grid g21" style="margin-top:16px">
     <div class="card"><h3>Monthly spending trend</h3>${hasData(ms) ? barChart(ms.map(m => m.label), [{name: 'Spending', color: '#ec4899', pts: ms.map(m => monthTotal(m.ym, 'expense'))}, {name: 'Income', color: '#22c55e', pts: ms.map(m => monthIncome(m.ym))}]) : emptyBox('arrows', 'No spending logged yet', 'Add your first expense below and your monthly trend will appear here.')}</div>
     <div class="card"><h3>This month by category</h3>${Object.keys(cats).length ? donut(Object.entries(cats).map(([k, v], i) => ({label: k, value: v, color: COLORS[i % 8]})), ['Spent', fmt(cm, 1)]) : '<div class="empty">No spending yet</div>'}</div>
   </div>
+  ${insightsCards()}
+  ${challengesCard()}
   <form class="card" id="addtx" data-form="tx" style="margin-top:16px"><h3>Add transaction</h3>
     <div class="form">
       <label class="lbl">Type<select name="kind"><option value="expense">Expense</option><option value="income">Extra income</option></select></label>
@@ -499,7 +587,9 @@ const EDIT = {
     ['name', 'Goal', 'text'], ['target', 'Target', 'number'], ['saved', 'Saved so far', 'number'], ['date', 'Target date', 'date']]},
   slip: {title: 'Edit pay slip', url: '/api/payslips/', list: () => S.payslips, sort: sortSlips, fields: [
     ['title', 'Title', 'text'], ['pay_date', 'Pay date', 'date'], ['category', 'Category', 'select', SLIP_CATS], ['gross', 'Gross', 'number'], ['allowances', 'Allowances (part of gross)', 'number'],
-    ['tax', 'Tax', 'number'], ['pension', 'Pension / PF', 'number'], ['insurance', 'Insurance', 'number'], ['other', 'Other deductions', 'number'], ['notes', 'Notes', 'text']]}
+    ['tax', 'Tax', 'number'], ['pension', 'Pension / PF', 'number'], ['insurance', 'Insurance', 'number'], ['other', 'Other deductions', 'number'], ['notes', 'Notes', 'text']]},
+  challenge: {title: 'Edit challenge', url: '/api/challenges/', list: () => S.challenges || [], fields: [
+    ['name', 'Name', 'text'], ['category', 'Category', 'select', () => [['All', 'All spending'], ...allCats().map(c => [c, c])]], ['limit', 'Limit', 'number'], ['period', 'Period', 'select', [['month', 'Per month'], ['week', 'Per week (Mon to Sun)']]]]}
 };
 let editing = null;
 const closeEdit = () => { const m = $('#modal'); if (m) m.remove(); editing = null; };
@@ -637,6 +727,12 @@ document.addEventListener('submit', async e => {
       case 'contribute': { const g = S.goals.find(x => same(x.id, editing.id)), r = await api('PUT', '/api/goals/' + g.id, {name: g.name, target: g.target, saved: g.saved + num(d.amount), date: g.date}); S.goals[S.goals.indexOf(g)] = r; closeEdit(); flashGoal = r.id; toast(`Added ${fmt(num(d.amount))} to ${r.name}. Now ${fmt(r.saved)} of ${fmt(r.target)}`); route(); flashGoal = null; break; }
       case 'newcat': { const r = await api('POST', '/api/categories', {name: d.name, bucket: d.bucket}); (S.categories = S.categories || []).push(r); addCategoryEverywhere(r.name, catTarget); renderCatChips(); closeCat(); toast(`Category "${r.name}" added`); break; }
       case 'tourfinish': { const r = await api('PUT', '/api/profile', {...S.profile, pay_frequency: d.pay_frequency, base_salary: d.base_salary, tax_rate: d.tax_rate || 0, cash: d.cash || 0}); S.profile = r.profile; S.calc = r.calc; S.cash = r.cash; await endTour(); toast('You are all set'); go('#/dashboard'); break; }
+      case 'challenge': { const r = await api('POST', '/api/challenges', {name: d.name, category: d.category, limit: d.limit, period: d.period}); (S.challenges = S.challenges || []).push(r); toast('Challenge started'); route(); break; }
+      case 'importsave': {
+        const rows = [...f.querySelectorAll('#impout .irow:not(.ihead)')].filter(r => r.querySelector('[name=pick]').checked).map(r => { const q = n => r.querySelector(`[name=${n}]`).value; return {date: q('t'), desc: q('d').trim(), cat: q('c'), amount: q('a'), kind: q('k')}; });
+        if (!rows.length) throw new Error('Tick at least one transaction to save');
+        const r = await api('POST', '/api/transactions/bulk', {items: rows}); S.tx.push(...r.items); sortTx(); toast(`${r.items.length} transaction${r.items.length > 1 ? 's' : ''} imported`); route(); break;
+      }
       case 'famcreate': S.family = (await api('POST', '/api/family/create', d)).family; toast('Family created'); route(); break;
       case 'famjoin': S.family = (await api('POST', '/api/family/join', d)).family; toast('Joined family'); route(); break;
     }
@@ -667,6 +763,16 @@ document.addEventListener('click', async e => {
       case 'newcat': askNewCategory(null); return;
       case 'closecat': closeCat(); return;
       case 'delcat': if (!confirm('Delete this category? Existing transactions keep its name.')) return; await api('DELETE', '/api/categories/' + id); S.categories = customCats().filter(x => !same(x.id, id)); break;
+      case 'importparse': { const txt = $('#imptext').value; if (!txt.trim()) throw new Error('Paste at least one message first'); $('#impout').innerHTML = '<span class="mut">Reading messages…</span>'; renderImport(await api('POST', '/api/import/parse', {text: txt})); return; }
+      case 'importsample': $('#imptext').value = sampleSms(); return;
+      case 'importall': { const boxes = [...document.querySelectorAll('#impout input[name=pick]')], on = boxes.some(x => !x.checked); boxes.forEach(x => { x.checked = on; }); return; }
+      case 'delch': if (!confirm('Delete this challenge?')) return; await api('DELETE', '/api/challenges/' + id); S.challenges = (S.challenges || []).filter(x => !same(x.id, id)); break;
+      case 'askcoach': {
+        b.disabled = true; const out = $('#coachout'); out.innerHTML = '<span class="mut">Thinking…</span>';
+        try { const r = await api('POST', '/api/coach', {question: ($('#coachq') || {}).value || ''}); out.innerHTML = r.ai ? `<div class="coachtext">${esc(r.text)}</div>` : `<div class="mut">${esc(r.notice || 'The AI coach is not available right now. The tips above still apply.')}</div>`; }
+        catch (err) { out.innerHTML = ''; throw err; } finally { b.disabled = false; }
+        return;
+      }
       case 'closemodal': closeEdit(); return;
       case 'tournext': if (tour && tour.i < TOUR.length - 1) { tour.i++; renderTour(); } return;
       case 'tourback': if (tour && tour.i > 0) { tour.i--; renderTour(); } return;

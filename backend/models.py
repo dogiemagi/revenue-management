@@ -111,6 +111,20 @@ class Category(Base):
         return {"id": self.id, "name": self.name, "bucket": self.bucket}
 
 
+class Challenge(Base):
+    """A spending challenge: stay under `limit_amount` in `category` ('All' = everything) per week or month."""
+    __tablename__ = "challenges"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = _uid()
+    name: Mapped[str] = mapped_column(String(60))
+    category: Mapped[str] = mapped_column(String(30), default="All")
+    limit_amount: Mapped[float] = mapped_column(Float)
+    period: Mapped[str] = mapped_column(String(5), default="month")
+
+    def dict(self):
+        return {"id": self.id, "name": self.name, "category": self.category, "limit": self.limit_amount, "period": self.period}
+
+
 class Goal(Base):
     __tablename__ = "goals"
     id: Mapped[int] = mapped_column(primary_key=True)

@@ -16,11 +16,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from . import coach as coach_mod
 from . import services as svc
+from .importer import parse_messages
 from .calc import calculate
-from .models import Category, Family, Goal, Holding, Payslip, SessionLocal, Transaction, User, init_db
-from .schemas import (CATS, CategoryIn, FamilyCreate, FamilyJoin, GoalIn, HoldingBulk, HoldingIn, HoldingPatch, LoginIn, PayslipIn, ProfileIn,
-                      RegisterIn, SettingsIn, TxBulk, TxIn)
+from .models import Category, Challenge, Family, Goal, Holding, Payslip, SessionLocal, Transaction, User, init_db
+from .schemas import (CATS, CategoryIn, ChallengeIn, CoachIn, FamilyCreate, FamilyJoin, GoalIn, HoldingBulk, HoldingIn, HoldingPatch, LoginIn, PayslipIn, ProfileIn,
+                      ImportIn, RegisterIn, SettingsIn, TxBulk, TxIn)
 from .security import check_pw, hash_pw, limited, make_token, read_token, SESSION_DAYS
 
 PUBLIC = Path(__file__).resolve().parent.parent / "public"
@@ -282,6 +284,67 @@ def add_category(body: CategoryIn, user: User = Depends(current_user), db: Sessi
 
 
 app.delete("/api/categories/{id_}", tags=["spending"])(_delete(Category))
+
+
+# ---------- smart import (paste bank / UPI SMS text, review, then save through /api/transactions/bulk) ----------
+@app.post("/api/import/parse", tags=["spending"])
+def import_parse(body: ImportIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    custom = [c.name for c in db.scalars(select(Category).where(Category.user_id == user.id))]
+    res = parse_messages(body.text, custom)               # the pasted text is parsed in memory only; it is never stored or logged
+    dates = {i["date"] for i in res["items"]}
+    existing = set()
+    if dates:
+        existing = {(t.date, round(t.amount, 2), t.kind) for t in db.scalars(select(Transaction).where(Transaction.user_id == user.id, Transaction.date.in_(dates)))}
+    for i in res["items"]:
+        i["duplicate"] = (i["date"], i["amount"], i["kind"]) in existing
+    return res
+
+
+# ---------- challenges ----------
+def _challenge_fields(body: ChallengeIn, db: Session, user: User) -> dict:
+    if body.category != "All" and body.category not in allowed_categories(db, user):
+        raise bad("Invalid category")
+    name = body.name or (f"{body.category} budget" if body.category != "All" else "Overall spending budget")
+    return {"name": name, "category": body.category, "limit_amount": body.limit, "period": body.period}
+
+
+@app.post("/api/challenges", tags=["challenges"])
+def add_challenge(body: ChallengeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    if len(db.scalars(select(Challenge).where(Challenge.user_id == user.id)).all()) >= 20:
+        raise bad("You can have up to 20 challenges")
+    c = Challenge(user_id=user.id, **_challenge_fields(body, db, user))
+    db.add(c)
+    db.commit()
+    return c.dict()
+
+
+@app.put("/api/challenges/{id_}", tags=["challenges"])
+def edit_challenge(id_: int, body: ChallengeIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    c = _owned(db, Challenge, id_, user)
+    if not c:
+        raise bad("Not found", 404)
+    for k, v in _challenge_fields(body, db, user).items():
+        setattr(c, k, v)
+    db.commit()
+    return c.dict()
+
+
+app.delete("/api/challenges/{id_}", tags=["challenges"])(_delete(Challenge))
+
+
+# ---------- spending coach (rule-based tips always; AI answer when ANTHROPIC_API_KEY is configured) ----------
+@app.post("/api/coach", tags=["coach"])
+def coach(body: CoachIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    summary = coach_mod.summarize(db, user)
+    tips = coach_mod.rule_tips(summary)
+    if not svc.coach_enabled():
+        return {"ai": False, "tips": tips}
+    if limited(str(user.id), "coach", 10, 3600):
+        raise bad("You have reached the hourly coach limit. Please try again later.", 429)
+    try:
+        return {"ai": True, "text": coach_mod.ask_claude(summary, body.question), "tips": tips}
+    except coach_mod.CoachUnavailable as e:
+        return {"ai": False, "tips": tips, "notice": str(e)}
 
 
 # ---------- transactions ----------

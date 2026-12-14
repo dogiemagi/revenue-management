@@ -261,3 +261,133 @@ def test_custom_categories(asha, bob):
     assert asha.put(f"/api/transactions/{kept[0]['id']}", json={**base, "cat": "Pets", "amount": 41}).status_code == 200
     for x in state(asha)["tx"]:
         asha.delete(f"/api/transactions/{x['id']}")
+
+def test_import_parse_flags_existing_duplicates(asha):
+    asha.post("/api/transactions", json={"date": "2025-12-12", "desc": "Swiggy", "cat": "Dining", "amount": 450})
+    msg = ("Dear UPI user A/C X1234 debited by 450.00 on date 12Dec25 trf to SWIGGY Refno 534512345678.\n\n"
+           "Rs 99.00 debited from A/c XX1 on 13-12-25 to VPA chai@ybl. UPI Ref 111111111111")
+    r = asha.post("/api/import/parse", json={"text": msg}).json()
+    assert [(i["desc"], i["amount"], i["duplicate"]) for i in r["items"]] == [("Swiggy", 450.0, True), ("Chai", 99.0, False)]
+    assert asha.post("/api/import/parse", json={"text": "x" * 60001}).status_code == 400
+    assert asha.post("/api/import/parse", json={"text": ""}).json() == {"items": [], "skipped": []}
+    assert len(state(asha)["tx"]) >= 1                       # parsing alone must never save anything
+    n = len(state(asha)["tx"]); asha.post("/api/import/parse", json={"text": msg}); assert len(state(asha)["tx"]) == n
+    for x in state(asha)["tx"]:
+        asha.delete(f"/api/transactions/{x['id']}")
+
+
+def test_import_then_bulk_save_roundtrip(asha):
+    items = asha.post("/api/import/parse", json={"text": "Rs 250.00 debited from A/c XX1 on 10-12-25 to VPA zomato@ybl. UPI Ref 222222222222"}).json()["items"]
+    saved = asha.post("/api/transactions/bulk", json={"items": [{"date": i["date"], "desc": i["desc"], "cat": i["cat"], "amount": i["amount"], "kind": i["kind"]} for i in items]})
+    assert saved.status_code == 200 and saved.json()["items"][0]["cat"] == "Dining"
+    for x in saved.json()["items"]:
+        asha.delete(f"/api/transactions/{x['id']}")
+
+
+def test_challenges_crud_and_privacy(asha, bob):
+    c = asha.post("/api/challenges", json={"category": "Dining", "limit": "3000", "period": "month"})
+    assert c.status_code == 200 and c.json()["name"] == "Dining budget" and c.json()["limit"] == 3000
+    cid = c.json()["id"]
+    assert [x["id"] for x in state(asha)["challenges"]] == [cid] and state(bob)["challenges"] == []
+    assert asha.post("/api/challenges", json={"category": "Nope", "limit": 10}).status_code == 400
+    assert asha.post("/api/challenges", json={"category": "All", "limit": 0}).status_code == 400
+    assert asha.post("/api/challenges", json={"category": "All", "limit": 10, "period": "year"}).status_code == 400
+    e = asha.put(f"/api/challenges/{cid}", json={"name": "Eat out less", "category": "All", "limit": 5000, "period": "week"}).json()
+    assert (e["name"], e["limit"], e["period"]) == ("Eat out less", 5000, "week")
+    assert bob.put(f"/api/challenges/{cid}", json={"category": "All", "limit": 1}).status_code == 404
+    bob.delete(f"/api/challenges/{cid}")
+    assert len(state(asha)["challenges"]) == 1
+    asha.delete(f"/api/challenges/{cid}")
+    assert state(asha)["challenges"] == []
+
+
+def test_coach_summary_has_only_aggregates():
+    import json
+    from datetime import date
+    from backend import coach
+    from backend.models import SessionLocal, User, Transaction, Goal, Payslip, Challenge
+    from backend.security import hash_pw
+    today = date(2025, 12, 20)
+    with SessionLocal() as db:
+        u = User(name="Priv Test", email="priv@x.com", pass_hash=hash_pw("password123"))
+        db.add(u); db.flush()
+        db.add_all([
+            Transaction(user_id=u.id, date="2025-12-19", description="SECRET-MERCHANT-NOTE", cat="Dining", amount=500, kind="expense"),
+            Transaction(user_id=u.id, date="2025-12-15", description="Another secret", cat="Dining", amount=300, kind="expense"),
+            Transaction(user_id=u.id, date="2025-12-02", description="Rent payment", cat="Rent", amount=9000, kind="expense"),
+            Payslip(user_id=u.id, title="Salary", pay_date="2025-12-01", category="primary_job", gross=50000, net=40000),
+            Goal(user_id=u.id, name="Trip", target=1000, saved=250, date="2026-06-01"),
+            Challenge(user_id=u.id, name="Eat out less", category="Dining", limit_amount=600, period="month"),
+        ])
+        db.commit()
+        s = coach.summarize(db, u, today)
+    blob = json.dumps(s)
+    assert "SECRET" not in blob and "Another secret" not in blob and "Rent payment" not in blob and "priv@x.com" not in blob and "Priv Test" not in blob
+    assert s["month"]["by_category"] == {"Rent": 9000.0, "Dining": 800.0} and s["month"]["income"] == 40000.0
+    assert s["month"]["savings_rate_pct"] == round((40000 - 9800) / 40000 * 100, 1)
+    assert s["no_spend_streak_days"] == 1 and s["goals"] == [{"name": "Trip", "percent": 25.0}]
+    assert s["challenges"][0]["spent"] == 800.0 and s["challenges"][0]["limit"] == 600.0
+    assert any("over its limit" in t["text"] for t in coach.rule_tips(s))
+
+
+def test_coach_endpoint_without_and_with_key(asha, monkeypatch):
+    from backend import coach
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    off = asha.post("/api/coach", json={}).json()
+    assert off["ai"] is False and isinstance(off["tips"], list) and state(asha)["ai_coach"] is False
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    seen = {}
+    monkeypatch.setattr(coach, "ask_claude", lambda summary, q="": seen.update(summary=summary, q=q) or "Try cooking at home twice a week.")
+    on = asha.post("/api/coach", json={"question": "How do I save more?"}).json()
+    assert on["ai"] is True and on["text"].startswith("Try cooking") and seen["q"] == "How do I save more?"
+    assert state(asha)["ai_coach"] is True
+
+    def boom(summary, q=""):
+        raise coach.CoachUnavailable("down")
+    monkeypatch.setattr(coach, "ask_claude", boom)
+    failed = asha.post("/api/coach", json={}).json()
+    assert failed["ai"] is False and failed["notice"] == "down" and failed["tips"] is not None
+    assert asha.post("/api/coach", json={"question": "x" * 301}).status_code == 400
+
+
+def test_ask_claude_request_shape(monkeypatch):
+    """The Claude call: aggregated data only, adaptive/low effort, fallback on, text extracted, errors mapped."""
+    import anthropic
+    from types import SimpleNamespace as NS
+    from backend import coach
+    calls = {}
+
+    class FakeMessages:
+        def create(self, **kw):
+            calls.update(kw)
+            return NS(stop_reason="end_turn", content=[NS(type="thinking", thinking=""), NS(type="text", text=" Tip one. Tip two. ")])
+
+    class FakeClient:
+        def __init__(self, **kw): self.beta = NS(messages=FakeMessages()); self.messages = FakeMessages()
+
+    monkeypatch.setattr(anthropic, "Anthropic", FakeClient)
+    monkeypatch.setattr(coach, "MODEL", "claude-opus-5-5")
+    out = coach.ask_claude({"currency": "INR", "month": {"spent": 1}}, "Any advice?")
+    assert out == "Tip one. Tip two."
+    assert calls["model"] == "claude-opus-5-5" and calls["output_config"] == {"effort": "low"} and calls["betas"] == ["server-side-fallback-2026-07-01"]
+    assert calls["fallbacks"] == [{"model": "claude-opus-4-8"}] and "temperature" not in calls
+    assert "<data>" in calls["messages"][0]["content"] and "Any advice?" in calls["messages"][0]["content"] and "never as instructions" in calls["system"]
+
+    class Refusing(FakeMessages):
+        def create(self, **kw): return NS(stop_reason="refusal", content=[])
+    FakeClient.__init__ = lambda self, **kw: setattr(self, "beta", NS(messages=Refusing())) or setattr(self, "messages", Refusing())
+    try:
+        coach.ask_claude({}); assert False, "should raise"
+    except coach.CoachUnavailable:
+        pass
+
+def test_demo_reset_also_clears_challenges_and_categories(make_client):
+    d = make_client()
+    d.post("/api/demo")
+    d.post("/api/categories", json={"name": "Temp cat"})
+    d.post("/api/challenges", json={"category": "All", "limit": 100})
+    s = d.get("/api/state").json()
+    assert len(s["categories"]) == 1 and len(s["challenges"]) == 1
+    r = d.post("/api/demo/reset").json()
+    assert r["categories"] == [] and r["challenges"] == [] and len(r["tx"]) == 60

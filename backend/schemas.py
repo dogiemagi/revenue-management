@@ -62,6 +62,21 @@ class CategoryIn(Form):
     bucket: Literal["needs", "wants"] = "wants"
 
 
+class ImportIn(Form):
+    text: Annotated[str, StringConstraints(max_length=60000)] = ""
+
+
+class ChallengeIn(Form):
+    name: Annotated[str, StringConstraints(strip_whitespace=True, max_length=60)] = ""
+    category: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)] = "All"
+    limit: Positive
+    period: Literal["week", "month"] = "month"
+
+
+class CoachIn(Form):
+    question: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+
 class TxBulk(Form):
     items: Annotated[list[TxIn], Field(min_length=1, max_length=200)]
 

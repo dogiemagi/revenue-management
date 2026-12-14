@@ -7,8 +7,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from .calc import calculate
-from .models import Category, Family, Goal, Holding, Payslip, Setting, Transaction, User
+from .models import Category, Challenge, Family, Goal, Holding, Payslip, Setting, Transaction, User
 from .security import hash_pw
+
+
+def coach_enabled() -> bool:
+    import os
+    return bool(os.environ.get("ANTHROPIC_API_KEY"))
 
 
 def default_settings() -> dict:
@@ -69,6 +74,8 @@ def full_state(db: Session, user: User) -> dict:
         "tx": [t.dict() for t in _rows(db, Transaction, user.id, Transaction.date.desc(), Transaction.id.desc())],
         "goals": [g.dict() for g in _rows(db, Goal, user.id, Goal.date)],
         "categories": [c.dict() for c in _rows(db, Category, user.id, Category.id)],
+        "challenges": [c.dict() for c in _rows(db, Challenge, user.id, Challenge.id)],
+        "ai_coach": coach_enabled(),
         "payslips": [p.dict() for p in _rows(db, Payslip, user.id, Payslip.pay_date.desc(), Payslip.id.desc())],
         "family": family_view(db, user),
     }
@@ -105,7 +112,7 @@ def seed_user(db: Session, uid: int) -> None:
         seed = (seed * 9301 + 49297) % 233280
         return seed / 233280
 
-    for model in (Holding, Transaction, Goal, Payslip):
+    for model in (Holding, Transaction, Goal, Payslip, Challenge, Category):
         db.execute(delete(model).where(model.user_id == uid))
     profile = {**default_settings()["profile"], "base_salary": 75000, "allowances": 12000, "bonus_expected": 5000, "tax_rate": 15, "pension_rate": 6,
                "insurance_deduction": 2500, "other_deductions": 1000}
