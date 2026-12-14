@@ -89,3 +89,12 @@ def test_limits_and_empty_input():
     assert parse_messages("", today=TODAY) == {"items": [], "skipped": []}
     many = "\n\n".join(f"Rs {i + 1}.00 debited to shop{i}. Ref 9{i:011d}" for i in range(300))
     assert len(parse_messages(many, today=TODAY)["items"]) <= 200
+
+
+def test_real_hdfc_multiline_with_helpline_footer():
+    """Real-world HDFC format (account digits and ref masked): the 'UPI to <helpline number>' footer must not become the merchant."""
+    msg = "Sent Rs.479.86\nFrom HDFC Bank A/C *0000\nTo Ploar Bear Madhapur\nOn 14/12/26\nRef 600000000000\nNot You?\nCall 18002586161/SMS BLOCK UPI to 7308080808"
+    r = parse_messages(msg, today=date(2026, 12, 14))
+    assert len(r["items"]) == 1 and r["skipped"] == []
+    t = r["items"][0]
+    assert (t["kind"], t["amount"], t["date"], t["desc"], t["cat"], t["ref"]) == ("expense", 479.86, "2026-12-14", "Ploar Bear Madhapur", "Other", "600000000000")

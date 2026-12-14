@@ -295,8 +295,16 @@ def import_parse(body: ImportIn, user: User = Depends(current_user), db: Session
     existing = set()
     if dates:
         existing = {(t.date, round(t.amount, 2), t.kind) for t in db.scalars(select(Transaction).where(Transaction.user_id == user.id, Transaction.date.in_(dates)))}
+    # learn from the user's own history: a merchant they already categorised keeps that category (beats keyword guesses)
+    allowed, history = allowed_categories(db, user), {}
+    for desc, cat in db.execute(select(Transaction.description, Transaction.cat).where(Transaction.user_id == user.id, Transaction.kind == "expense")
+                                .order_by(Transaction.date.desc(), Transaction.id.desc()).limit(1500)):
+        history.setdefault(desc.strip().lower(), cat)
     for i in res["items"]:
         i["duplicate"] = (i["date"], i["amount"], i["kind"]) in existing
+        learned = history.get(i["desc"].strip().lower())
+        if i["kind"] == "expense" and learned in allowed:
+            i["cat"], i["learned"] = learned, True
     return res
 
 

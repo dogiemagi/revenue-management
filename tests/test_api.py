@@ -391,3 +391,13 @@ def test_demo_reset_also_clears_challenges_and_categories(make_client):
     assert len(s["categories"]) == 1 and len(s["challenges"]) == 1
     r = d.post("/api/demo/reset").json()
     assert r["categories"] == [] and r["challenges"] == [] and len(r["tx"]) == 60
+
+def test_import_learns_category_from_user_history(asha):
+    msg = "Sent Rs.479.86\nFrom HDFC Bank A/C *0000\nTo Ploar Bear Madhapur\nOn 14/12/26\nRef 600000000001"
+    first = asha.post("/api/import/parse", json={"text": msg}).json()["items"][0]
+    assert first["cat"] == "Other" and "learned" not in first                      # nothing known yet
+    t = asha.post("/api/transactions", json={"date": "2026-11-01", "desc": "Ploar Bear Madhapur", "cat": "Dining", "amount": 120})
+    again = asha.post("/api/import/parse", json={"text": msg}).json()["items"][0]
+    assert again["cat"] == "Dining" and again["learned"] is True                    # the user's own choice wins
+    asha.delete(f"/api/transactions/{t.json()['id']}")
+    assert asha.post("/api/import/parse", json={"text": msg}).json()["items"][0]["cat"] == "Other"
