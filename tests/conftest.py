@@ -14,6 +14,15 @@ from fastapi.testclient import TestClient  # noqa: E402
 from backend.main import app  # noqa: E402
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _fresh_rate_limits():
+    """Each module starts with its own rate-limit budget (all tests share one client IP)."""
+    from backend.security import _hits
+    _hits.clear()
+    yield
+    _hits.clear()
+
+
 @pytest.fixture(scope="session")
 def make_client():
     clients = []

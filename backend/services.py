@@ -3,11 +3,11 @@ import json
 import secrets
 from datetime import date, timedelta
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.orm import Session
 
 from .calc import calculate
-from .models import Category, Challenge, Family, Goal, Holding, Payslip, Setting, Transaction, User
+from .models import Category, Challenge, Family, Goal, Holding, ImportToken, InboxItem, Payslip, Setting, Transaction, User
 from .security import hash_pw
 
 
@@ -18,7 +18,7 @@ def coach_enabled() -> bool:
 
 def default_settings() -> dict:
     return {
-        "currency": "INR", "theme": "dark", "cash": 0, "onboarded": False, "alloc": {"needs": 50, "wants": 30},
+        "currency": "INR", "theme": "dark", "cash": 0, "onboarded": False, "auto_save": True, "alloc": {"needs": 50, "wants": 30},
         "growth": {"years": 20, "step": 8, "infl": 5, "target": 10_000_000, "ret": None, "start": None, "monthly": None},
         "profile": {"pay_frequency": "monthly", "base_salary": 0, "allowances": 0, "bonus_expected": 0, "tax_rate": 0,
                     "pension_rate": 0, "insurance_deduction": 0, "other_deductions": 0, "standard_hours_per_week": 40,
@@ -76,6 +76,8 @@ def full_state(db: Session, user: User) -> dict:
         "categories": [c.dict() for c in _rows(db, Category, user.id, Category.id)],
         "challenges": [c.dict() for c in _rows(db, Challenge, user.id, Challenge.id)],
         "ai_coach": coach_enabled(),
+        "import_configured": db.scalar(select(ImportToken.id).where(ImportToken.user_id == user.id)) is not None,
+        "inbox_pending": db.scalar(select(func.count(InboxItem.id)).where(InboxItem.user_id == user.id, InboxItem.status == "pending")) or 0,
         "payslips": [p.dict() for p in _rows(db, Payslip, user.id, Payslip.pay_date.desc(), Payslip.id.desc())],
         "family": family_view(db, user),
     }
@@ -112,7 +114,7 @@ def seed_user(db: Session, uid: int) -> None:
         seed = (seed * 9301 + 49297) % 233280
         return seed / 233280
 
-    for model in (Holding, Transaction, Goal, Payslip, Challenge, Category):
+    for model in (Holding, Transaction, Goal, Payslip, Challenge, Category, InboxItem):
         db.execute(delete(model).where(model.user_id == uid))
     profile = {**default_settings()["profile"], "base_salary": 75000, "allowances": 12000, "bonus_expected": 5000, "tax_rate": 15, "pension_rate": 6,
                "insurance_deduction": 2500, "other_deductions": 1000}

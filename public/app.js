@@ -61,7 +61,14 @@ async function api(method, url, body) {
   const r = await fetch(url, {method, credentials: 'same-origin', headers: body ? {'Content-Type': 'application/json'} : {}, body: body ? JSON.stringify(body) : undefined});
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && S) { S = null; route(); }
-  if (!r.ok) throw new Error(j.error || 'Request failed');
+  if (!r.ok) { const e = new Error(j.error || 'Request failed'); e.code = j.code; throw e; }
+  return j;
+}
+async function apiForm(url, form) {   // multipart upload (statement files)
+  const r = await fetch(url, {method: 'POST', credentials: 'same-origin', body: form});
+  const j = await r.json().catch(() => ({}));
+  if (r.status === 401 && S) { S = null; route(); }
+  if (!r.ok) { const e = new Error(j.error || 'Upload failed'); e.code = j.code; throw e; }
   return j;
 }
 let toastT;
@@ -324,7 +331,7 @@ pages.payslips = () => {
 };
 
 const bulkRow = (kind = 'expense', date = iso(new Date())) => `<div class="brow">
-  <select name="k" aria-label="Type"><option value="expense" ${kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${kind === 'income' ? 'selected' : ''}>Extra income</option></select>
+  <select name="k" aria-label="Type"><option value="expense" ${kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${kind === 'income' ? 'selected' : ''}>Extra income</option><option value="transfer" ${kind === 'transfer' ? 'selected' : ''}>Transfer</option></select>
   <input name="t" type="date" value="${date}" aria-label="Date">
   <input name="d" placeholder="e.g. Groceries" maxlength="120" aria-label="Description">
   <select name="c" aria-label="Category" data-cat>${catOptions()}</select>
@@ -356,10 +363,17 @@ function importCard() {
     <textarea id="imptext" rows="5" placeholder="Rs 450.00 debited from A/c XX1234 on 12-12-25 to VPA swiggy@okaxis. UPI Ref No 534512345601..." style="background:var(--panel2);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:9px 11px;font:inherit;width:100%"></textarea>
     <div class="row" style="justify-content:flex-start;margin-top:10px;flex-wrap:wrap"><button type="button" class="btn primary" data-act="importparse">${ic('clipboard')} Detect transactions</button><button type="button" class="btn" data-act="importsample">Try a sample</button>
       <span class="mut" style="font-size:12px">${ic('lock')} Read once to find transactions. The text is not stored.</span></div>
+    <div class="stmt-sep"><span>or upload a bank statement</span></div>
+    <div class="stmt">
+      <label class="lbl">Statement file (CSV, Excel or PDF)<input type="file" id="stmtfile" accept=".csv,.xlsx,.xlsm,.pdf,text/csv,application/pdf"></label>
+      <label class="lbl">Password, only if the file is protected<input type="password" id="stmtpw" autocomplete="new-password" placeholder="e.g. your date of birth"></label>
+      <button type="button" class="btn primary" data-act="stmtparse">${ic('download')} Read statement</button></div>
+    <div class="err" id="stmtmsg" role="alert"></div>
+    <div class="mut" style="font-size:12px;line-height:1.5">${ic('lock')} Bank statement PDFs are usually locked with a password such as your date of birth or customer ID. Enter it once here. The file and password are used only to read the statement and are never saved.</div>
     <div id="impout" style="margin-top:14px"></div></form>`;
 }
 function renderImport(res) {
-  const {items, skipped} = res, out = $('#impout');
+  const total = res.items.length, items = res.items.slice(0, 400), skipped = res.skipped, out = $('#impout');
   const skip = skipped.length ? `<div class="mut" style="font-size:13px;margin-top:8px">${skipped.length} message${skipped.length > 1 ? 's' : ''} skipped: ${[...new Set(skipped.map(s => s.reason))].map(esc).join('; ')}.</div>` : '';
   if (!items.length) { out.innerHTML = `<div class="tip"><span>${ic('info')}</span><span>No transactions found. Paste the full SMS text, with a blank line between messages.</span></div>${skip}`; return; }
   const rows = items.map(t => `<div class="irow${t.duplicate ? ' dup' : ''}">
@@ -368,10 +382,10 @@ function renderImport(res) {
       <input name="d" value="${esc(t.desc)}" maxlength="120" aria-label="Description">
       <select name="c" data-cat aria-label="Category">${catOptions(t.cat)}</select>
       <input name="a" type="number" min="0.01" step="any" value="${t.amount}" aria-label="Amount">
-      <select name="k" aria-label="Type"><option value="expense" ${t.kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${t.kind === 'income' ? 'selected' : ''}>Extra income</option></select></div>
+      <select name="k" aria-label="Type"><option value="expense" ${t.kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${t.kind === 'income' ? 'selected' : ''}>Extra income</option><option value="transfer" ${t.kind === 'transfer' ? 'selected' : ''}>Transfer</option></select></div>
       ${t.duplicate ? '<div class="mut irow-note">Looks like one you already added (same date and amount), so it is unticked.</div>' : ''}${t.date_guessed ? '<div class="mut irow-note">No date found in this message. Today is used; change it if needed.</div>' : ''}`).join('');
   out.innerHTML = `<div class="irow ihead"><span></span><span>Date</span><span>Description</span><span>Category</span><span>Amount</span><span>Type</span></div>${rows}${skip}
-    <div class="row" style="justify-content:flex-start;margin-top:14px;flex-wrap:wrap"><button class="btn primary">Save selected</button><button type="button" class="btn" data-act="importall">Select all / none</button><span class="mut" style="font-size:13px">${items.length} found${items.some(t => t.duplicate) ? ', duplicates unticked' : ''}</span></div>`;
+    <div class="row" style="justify-content:flex-start;margin-top:14px;flex-wrap:wrap"><button class="btn primary">Save selected</button><button type="button" class="btn" data-act="importall">Select all / none</button><span class="mut" style="font-size:13px">${total > items.length ? `Showing the first ${items.length} of ${total}. Save these, then upload the file again to continue.` : `${items.length} found`}${items.some(t => t.duplicate) ? ', duplicates unticked' : ''}</span></div>`;
 }
 function insightsCards() {
   const st = streakInfo(), wk = weekCompare();
@@ -420,7 +434,7 @@ pages.spending = () => {
   ${challengesCard()}
   <form class="card" id="addtx" data-form="tx" style="margin-top:16px"><h3>Add transaction</h3>
     <div class="form">
-      <label class="lbl">Type<select name="kind"><option value="expense">Expense</option><option value="income">Extra income</option></select></label>
+      <label class="lbl">Type<select name="kind"><option value="expense">Expense</option><option value="income">Extra income</option><option value="transfer">Transfer (not spending)</option></select></label>
       <label class="lbl">Date<input name="date" type="date" value="${iso(new Date())}" required></label>
       <label class="lbl">Description<input name="desc" placeholder="e.g. Groceries" required maxlength="120"></label>
       <label class="lbl">Category<select name="cat" data-cat>${catOptions()}</select></label>
@@ -547,8 +561,108 @@ pages.family = () => {
   <div style="margin-top:16px"><button class="btn danger" data-act="leavefam">Leave family</button></div>`;
 };
 
+// ---------- Auto import: private phone link, Incoming inbox, auto-save ----------
+let ingestUrl = null;   // shown once after you create a key; never stored or returned by the server again
+const inboxState = {pending: [], auto_saved: [], loaded: false};
+
+async function saveInboxItem(id) {
+  const row = document.querySelector(`#view .irow[data-item="${id}"]`);
+  const body = {};
+  if (row) { const q = n => row.querySelector(`[name=${n}]`).value; Object.assign(body, {date: q('t'), desc: q('d').trim(), cat: q('c'), amount: num(q('a')), kind: q('k')}); }
+  return api('POST', `/api/inbox/${id}/save`, body);
+}
+async function loadInbox() {
+  try { const r = await api('GET', '/api/inbox'); Object.assign(inboxState, r, {loaded: true}); S.inbox_pending = r.pending.length; }
+  catch (err) { inboxState.loaded = true; }
+}
+function inboxRow(it, auto) {
+  const flags = [it.duplicate ? 'already recorded' : '', it.date_guessed ? 'no date in the message' : '', it.learned ? 'your usual category' : ''].filter(Boolean);
+  return `<div class="ibx${it.duplicate ? ' dup' : ''}" data-item="${it.id}">
+    <input name="t" type="date" value="${esc(it.date)}" aria-label="Date">
+    <input name="d" value="${esc(it.desc)}" maxlength="120" aria-label="Description">
+    <select name="c" data-cat aria-label="Category">${catOptions(it.cat)}</select>
+    <input name="a" type="number" min="0.01" step="any" value="${it.amount}" aria-label="Amount">
+    <select name="k" aria-label="Type"><option value="expense" ${it.kind === 'expense' ? 'selected' : ''}>Expense</option><option value="income" ${it.kind === 'income' ? 'selected' : ''}>Extra income</option><option value="transfer" ${it.kind === 'transfer' ? 'selected' : ''}>Transfer</option></select>
+    <span class="gactions">${auto
+      ? `<button type="button" class="btn sm" data-act="inboxundo" data-id="${it.id}" title="Undo this automatic save">Undo</button>`
+      : `<button type="button" class="btn sm primary" data-act="inboxsave" data-id="${it.id}">Save</button><button type="button" class="btn sm danger" data-act="inboxdismiss" data-id="${it.id}" title="Ignore this message" aria-label="Ignore">${ic('x')}</button>`}</span></div>
+    ${flags.length ? `<div class="mut irow-note">${esc(flags.join(' · '))}</div>` : ''}`;
+}
+function setupSteps() {
+  const origin = location.origin;
+  const url = ingestUrl ? origin + ingestUrl : null;
+  return `<ol class="steps">
+    <li><b>Create your private link</b><div class="mut">It is yours alone. Anyone with it can add transactions to your account, so do not share or post it.</div>
+      <div class="row" style="justify-content:flex-start;margin-top:8px;flex-wrap:wrap">
+        <button type="button" class="btn primary" data-act="mkkey">${ic('plus')} ${S.import_configured ? 'Create a new link' : 'Create my link'}</button>
+        ${S.import_configured ? `<button type="button" class="btn danger" data-act="revokekey">Turn off the link</button>` : ''}</div>
+      ${url ? `<div class="keybox"><code id="ingesturl">${esc(url)}</code><button type="button" class="btn sm" data-act="copykey">Copy</button>
+        <div class="mut" style="font-size:12px;margin-top:6px">${ic('alert')} Copy it now. For your safety it is shown only this once; if you lose it, create a new one.</div></div>`
+        : S.import_configured ? '<div class="mut" style="font-size:13px;margin-top:8px">A link is already active. Create a new one if you need to see it again, which turns off the old one.</div>' : ''}</li>
+    <li><b>Install a forwarder app on your Android phone</b>
+      <div class="mut">Use <b>SMS to URL Forwarder</b> (free and open source). It is <b>not on the Play Store</b>: Google only allows apps that read your SMS if they are your default messaging app, so forwarder apps are distributed elsewhere. Get it from <b>F-Droid</b> (search for "SMS to URL Forwarder") or from its GitHub releases page. Any app that can POST an SMS to a web address works.</div></li>
+    <li><b>Point it at your link</b>
+      <div class="mut">In the app, make a rule like this:</div>
+      <div class="kv"><span>Trigger</span><b>New SMS received</b></div>
+      <div class="kv"><span>From sender</span><b>your bank's sender ID (for example HDFCBK, SBIUPI, ICICIB)</b></div>
+      <div class="kv"><span>Action</span><b>HTTP POST</b></div>
+      <div class="kv"><span>URL</span><b>${url ? esc(url) : 'your private link from step 1'}</b></div>
+      <div class="kv"><span>Content type</span><b>text/plain</b></div>
+      <div class="kv"><span>Body</span><b>the full message text (the app's <code>%text%</code> or <code>%sms_message%</code> placeholder)</b></div>
+      <div class="kv"><span>Header (recommended)</span><b>Authorization: Bearer &lt;your key&gt;</b></div>
+      <div class="mut" style="margin-top:8px">If your app supports custom headers, send the key as the header above and use the plain address <code>${esc(location.origin)}/api/ingest</code> instead. A key inside the address can end up in server logs and in anything you paste the address into.</div>
+      <div class="mut" style="margin-top:6px">Filtering by your bank's sender keeps other texts, such as one-time passwords and promotions, off the internet entirely.</div></li>
+    <li><b>Make a test payment, or wait for your next one</b>
+      <div class="mut">The message appears below within seconds. ${S.auto_save ? 'Ones from merchants you have categorised before are saved for you; anything new waits here.' : 'Everything waits here for you to check.'}</div></li>
+  </ol>`;
+}
+pages.autoimport = () => {
+  const pend = inboxState.pending, auto = inboxState.auto_saved;
+  const inboxCard = !inboxState.loaded
+    ? '<div class="card"><span class="mut">Loading…</span></div>'
+    : `<div class="card"><h3>Incoming ${pend.length ? `<span class="pill">${pend.length} to check</span>` : ''}
+        <button type="button" class="btn sm" data-act="refreshinbox">${ic('rotate')} Refresh</button></h3>
+      ${pend.length
+        ? `<div class="ibx ibxhead"><span>Date</span><span>Description</span><span>Category</span><span>Amount</span><span>Type</span><span></span></div>${pend.map(i => inboxRow(i, false)).join('')}
+           <div class="row" style="justify-content:flex-start;margin-top:12px"><button type="button" class="btn primary" data-act="inboxsaveall">Save all</button></div>`
+        : emptyBox('clipboard', S.import_configured ? 'Nothing waiting' : 'Not set up yet',
+            S.import_configured ? 'Messages your phone forwards will appear here. Ones you have categorised before can be saved automatically.' : 'Follow the steps below to have your bank messages arrive by themselves.')}</div>
+    ${(inboxState.unparsed || []).length ? `<div class="card" style="margin-top:16px"><h3>Could not read <span class="pill">${inboxState.unparsed.length}</span></h3>
+      <div class="mut" style="font-size:13px;margin-bottom:10px">These arrived but FinFlow could not work out the amount or who was paid, so nothing was recorded. They are kept here rather than thrown away, so you can add them by hand and nothing goes missing quietly.</div>
+      ${inboxState.unparsed.map(i => `<div class="unread"><code>${esc(i.raw || '(text no longer kept)')}</code><button type="button" class="btn sm" data-act="inboxdismiss" data-id="${i.id}">Dismiss</button></div>`).join('')}</div>` : ''}
+    ${auto.length ? `<div class="card" style="margin-top:16px"><h3>Saved automatically <span class="pill">last 14 days</span></h3>
+      <div class="mut" style="font-size:13px;margin-bottom:10px">These were added for you because you had categorised the merchant before. Undo any of them and it comes back for review.</div>
+      <div class="ibx ibxhead"><span>Date</span><span>Description</span><span>Category</span><span>Amount</span><span>Type</span><span></span></div>${auto.map(i => inboxRow(i, true)).join('')}</div>` : ''}`;
+  return `
+  <div class="card setup"><span class="pi">${ic('clipboard')}</span>
+    <div><b>Hands-free import</b><div class="mut">Forward your bank's SMS from your Android phone and transactions arrive by themselves. Nothing to paste, nothing to upload.</div></div></div>
+  ${inboxCard}
+  <div class="card" style="margin-top:16px"><h3>Automatic saving</h3>
+    <label class="switch"><input type="checkbox" id="autosave" ${S.auto_save ? 'checked' : ''}>
+      <span>Save messages from merchants I have categorised before</span></label>
+    <div class="mut" style="font-size:13px;margin-top:8px;line-height:1.6">Only expenses, only merchants you have already categorised, only amounts up to ${fmt(20000)}, and never anything that looks like a repeat or is missing a date. Everything else waits for you. You can undo any automatic save.</div>
+  </div>
+  <div class="card" style="margin-top:16px"><h3>Set up your phone</h3>${setupSteps()}</div>
+  <div class="card" style="margin-top:16px"><h3>Privacy</h3>
+    <div class="stack" style="font-size:14px">
+      <div class="tip"><span>${ic('lock')}</span><span>Filter by your bank's sender in the forwarder app, so only bank messages ever leave your phone.</span></div>
+      <div class="tip"><span>${ic('shield')}</span><span>FinFlow stores only your private link's fingerprint, never the link itself. Message text is kept while an item is waiting, cleared once you deal with it, and removed after 30 days.</span></div>
+      <div class="tip"><span>${ic('alert')}</span><span>Anyone with your link can add transactions to your account (they cannot read your data). Turn it off any time above.</span></div>
+    </div></div>
+  <div class="card" style="margin-top:16px"><h3>Recent activity</h3>
+    <div class="mut" style="font-size:13px;margin-bottom:10px">Every attempt to use your link, so you can spot anything you did not expect. No message text is kept here.</div>
+    ${(inboxState.events || []).length
+      ? `<div class="tbl"><table><tr><th>When</th><th>Result</th><th>Detail</th></tr>${inboxState.events.map(e => `<tr><td>${esc((e.at || '').replace('T', ' ').slice(0, 16))}</td><td>${esc(e.outcome.replace(/_/g, ' '))}</td><td class="mut">${esc(e.detail || '')}</td></tr>`).join('')}</table></div>`
+      : '<div class="mut" style="font-size:13px">Nothing yet.</div>'}</div>
+  <div class="card" style="margin-top:16px"><h3>What this will miss</h3>
+    <div class="stack" style="font-size:14px">
+      <div class="tip"><span>${ic('alert')}</span><span>Banks are cutting back on SMS alerts for small UPI payments, and UPI Lite payments send no alert at all. Those spends will not reach FinFlow this way.</span></div>
+      <div class="tip"><span>${ic('info')}</span><span>So treat this as the quick, same-day stream and your monthly <a href="#/spending"><b>statement upload</b></a> as the complete record. Anything the statement adds that this missed is caught there.</span></div>
+    </div></div>`;
+};
+
 // ---------- router ----------
-const titles = {dashboard: 'Dashboard', salary: 'Salary & Budget', payslips: 'Pay Slips', spending: 'Spending', invest: 'Investments', growth: 'Growth Planner', family: 'Family'};
+const titles = {dashboard: 'Dashboard', salary: 'Salary & Budget', payslips: 'Pay Slips', spending: 'Spending', autoimport: 'Auto Import', invest: 'Investments', growth: 'Growth Planner', family: 'Family'};
 function route() {
   document.body.classList.toggle('authed', !!S);
   if (!S) {
@@ -562,12 +676,15 @@ function route() {
   document.title = titles[path] + ' · FinFlow';
   document.querySelectorAll('#nav a').forEach(a => a.classList.toggle('on', a.dataset.r === path));
   $('#who').textContent = S.user.name;
+  const badge = $('#nav a[data-r="autoimport"] .badge');
+  if (badge) { badge.textContent = S.inbox_pending || ''; badge.hidden = !S.inbox_pending; }
   $('#reset').hidden = !(S.user.demo && S.user.email === 'demo@finflow.local');
   $('#cur').value = S.currency; $('#cur')._cs?.sync();
   document.documentElement.dataset.theme = S.theme; themeIcon();
   $('#view').innerHTML = pages[path]();
   $('.side').classList.remove('open');
   if (path === 'growth') growthOut();
+  if (path === 'autoimport' && !inboxState.loaded) loadInbox().then(route);
   if (qs && qs.includes('add=1')) { const t = path === 'spending' ? $('#addtx') : path === 'invest' ? $('#addh') : null; if (t) { t.scrollIntoView({behavior: 'smooth'}); const i = t.querySelector('input[name=desc],input[name=name]'); if (i) setTimeout(() => i.focus(), 400); } }
   else scrollTo(0, 0);
   if (!S.onboarded && !tour) startTour();
@@ -579,7 +696,7 @@ const adopt = state => { S = state; sortTx(); sortSlips(); go('#/dashboard'); };
 // ---------- edit dialog ----------
 const EDIT = {
   tx: {title: 'Edit transaction', url: '/api/transactions/', list: () => S.tx, sort: sortTx, fields: [
-    ['kind', 'Type', 'select', [['expense', 'Expense'], ['income', 'Extra income']]], ['date', 'Date', 'date'], ['desc', 'Description', 'text'],
+    ['kind', 'Type', 'select', [['expense', 'Expense'], ['income', 'Extra income'], ['transfer', 'Transfer (not spending)']]], ['date', 'Date', 'date'], ['desc', 'Description', 'text'],
     ['cat', 'Category', 'select', () => [...allCats().map(c => [c, c]), ['__new__', '+ Add new category…']]], ['amount', 'Amount', 'number']]},
   holding: {title: 'Edit investment', url: '/api/holdings/', list: () => S.holdings, fields: [
     ['name', 'Name', 'text'], ['type', 'Type', 'select', TYPES.map(t => [t, t])], ['invested', 'Amount invested', 'number'], ['current', 'Current value', 'number'], ['sip', 'Monthly SIP', 'number']]},
@@ -763,6 +880,32 @@ document.addEventListener('click', async e => {
       case 'newcat': askNewCategory(null); return;
       case 'closecat': closeCat(); return;
       case 'delcat': if (!confirm('Delete this category? Existing transactions keep its name.')) return; await api('DELETE', '/api/categories/' + id); S.categories = customCats().filter(x => !same(x.id, id)); break;
+      case 'stmtparse': {
+        const file = $('#stmtfile').files[0], msg = $('#stmtmsg'); msg.textContent = '';
+        if (!file) throw new Error('Choose a statement file first');
+        if (file.size > 5 * 1024 * 1024) throw new Error('That file is too large (maximum 5 MB)');
+        $('#impout').innerHTML = '<span class="mut">Reading statement…</span>';
+        const fd = new FormData(); fd.append('file', file); fd.append('password', $('#stmtpw').value);
+        try { const res = await apiForm('/api/import/statement', fd); $('#stmtpw').value = ''; renderImport(res); }
+        catch (err) {
+          $('#impout').innerHTML = '';
+          if (err.code === 'password_required' || err.code === 'wrong_password') { msg.textContent = err.message; $('#stmtpw').value = ''; $('#stmtpw').focus(); return; }
+          throw err;
+        }
+        return;
+      }
+      case 'mkkey': { const r = await api('POST', '/api/import/token'); ingestUrl = r.path; S.import_configured = true; toast('Private link created'); route(); return; }
+      case 'revokekey': { if (!confirm('Turn off the link? Your phone will stop sending messages until you create a new one.')) return; await api('DELETE', '/api/import/token'); ingestUrl = null; S.import_configured = false; toast('Link turned off'); route(); return; }
+      case 'copykey': { try { await navigator.clipboard.writeText($('#ingesturl').textContent); toast('Link copied'); } catch { toast('Select the link and copy it manually', true); } return; }
+      case 'refreshinbox': { await loadInbox(); toast('Inbox refreshed'); route(); return; }
+      case 'inboxsave': { await saveInboxItem(id); await loadInbox(); const st = await api('GET', '/api/state'); S.tx = st.tx; sortTx(); toast('Saved'); route(); return; }
+      case 'inboxsaveall': {
+        const ids = [...document.querySelectorAll('#view .irow[data-item]')].map(r => r.dataset.item);
+        for (const i of ids) await saveInboxItem(i);
+        await loadInbox(); const st2 = await api('GET', '/api/state'); S.tx = st2.tx; sortTx(); toast(`${ids.length} saved`); route(); return;
+      }
+      case 'inboxdismiss': { await api('POST', `/api/inbox/${id}/dismiss`); await loadInbox(); route(); return; }
+      case 'inboxundo': { await api('POST', `/api/inbox/${id}/undo`); await loadInbox(); const st3 = await api('GET', '/api/state'); S.tx = st3.tx; sortTx(); toast('Undone'); route(); return; }
       case 'importparse': { const txt = $('#imptext').value; if (!txt.trim()) throw new Error('Paste at least one message first'); $('#impout').innerHTML = '<span class="mut">Reading messages…</span>'; renderImport(await api('POST', '/api/import/parse', {text: txt})); return; }
       case 'importsample': $('#imptext').value = sampleSms(); return;
       case 'importall': { const boxes = [...document.querySelectorAll('#impout input[name=pick]')], on = boxes.some(x => !x.checked); boxes.forEach(x => { x.checked = on; }); return; }
@@ -805,6 +948,7 @@ document.addEventListener('input', e => {
 });
 document.addEventListener('change', async e => {
   const t = e.target;
+  if (t.id === 'autosave') { S.auto_save = t.checked; try { await api('PUT', '/api/settings', {auto_save: t.checked}); toast(t.checked ? 'Automatic saving on' : 'Automatic saving off'); } catch (err) { fail(err); } return; }
   if (t.dataset.alloc) { saveSettings(); route(); }
   if (t.dataset.edit) { try { await api('PATCH', '/api/holdings/' + t.dataset.edit, {current: num(t.value)}); const h = S.holdings.find(h => same(h.id, t.dataset.edit)); if (h) h.current = num(t.value); toast('Value updated'); route(); } catch (err) { fail(err); } }
   if (t.id === 'fcat') { spendFilter = t.value; route(); }

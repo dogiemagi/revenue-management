@@ -54,7 +54,7 @@ class TxIn(Form):
     desc: Name
     cat: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)]   # built-in or user category, checked in the route
     amount: Positive
-    kind: Literal["expense", "income"] = "expense"
+    kind: Literal["expense", "income", "transfer"] = "expense"
 
 
 class CategoryIn(Form):
@@ -75,6 +75,14 @@ class ChallengeIn(Form):
 
 class CoachIn(Form):
     question: Annotated[str, StringConstraints(strip_whitespace=True, max_length=300)] = ""
+
+
+class InboxSaveIn(Form):
+    date: Optional[Day] = None
+    desc: Optional[Annotated[str, StringConstraints(strip_whitespace=True, max_length=120)]] = None
+    cat: Optional[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=30)]] = None
+    amount: Optional[Positive] = None
+    kind: Optional[Literal["expense", "income", "transfer"]] = None
 
 
 class TxBulk(Form):
@@ -158,6 +166,7 @@ class SettingsIn(Form):
     alloc: Optional[Alloc] = None
     growth: Optional[Growth] = None
     onboarded: Optional[bool] = None
+    auto_save: Optional[bool] = None
 
 
 class FamilyCreate(Form):

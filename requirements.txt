@@ -3,6 +3,12 @@ uvicorn[standard]>=0.30
 sqlalchemy>=2.0
 psycopg[binary]>=3.1     # Postgres driver (Neon)
 anthropic>=0.40          # optional AI spending coach (needs ANTHROPIC_API_KEY)
+pdfplumber>=0.11          # read PDF statements (incl. password-protected)
+openpyxl>=3.1            # read Excel statements
+msoffcrypto-tool>=5.4     # unlock password-protected Excel files
+python-multipart>=0.0.9   # file uploads
 # tests
 pytest>=8
 httpx>=0.27
+fpdf2>=2.7                # tests: generate sample PDFs
+pypdf>=4                 # tests: encrypt sample PDFs

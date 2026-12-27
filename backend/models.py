@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
-from sqlalchemy import DateTime, Float, ForeignKey, Integer, MetaData, String, Text, create_engine, event, func
+from sqlalchemy import DateTime, Float, ForeignKey, Integer, MetaData, String, Text, UniqueConstraint, create_engine, event, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -123,6 +123,51 @@ class Challenge(Base):
 
     def dict(self):
         return {"id": self.id, "name": self.name, "category": self.category, "limit": self.limit_amount, "period": self.period}
+
+
+class ImportToken(Base):
+    """One private key per user for the phone link. Only its SHA-256 hash is stored."""
+    __tablename__ = "import_tokens"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(ForeignKey(_t("users.id"), ondelete="CASCADE"), unique=True, index=True)
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[Optional[str]] = mapped_column(String(40))
+
+
+class InboxItem(Base):
+    """A bank message received from the phone link, waiting for review (or auto-saved, with undo)."""
+    __tablename__ = "inbox_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = _uid()
+    received_at: Mapped[str] = mapped_column(String(40))
+    status: Mapped[str] = mapped_column(String(12), index=True)          # pending | auto_saved | saved | dismissed
+    fingerprint: Mapped[str] = mapped_column(String(64))
+    raw: Mapped[Optional[str]] = mapped_column(Text, default="")         # message text; cleared on resolve, purged after 30 days
+    date: Mapped[str] = mapped_column(String(10))
+    amount: Mapped[float] = mapped_column(Float)
+    kind: Mapped[str] = mapped_column(String(10))
+    description: Mapped[str] = mapped_column(String(120))
+    cat: Mapped[str] = mapped_column(String(30))
+    ref: Mapped[Optional[str]] = mapped_column(String(40), default="")
+    duplicate: Mapped[int] = mapped_column(Integer, default=0)
+    date_guessed: Mapped[int] = mapped_column(Integer, default=0)
+    learned: Mapped[int] = mapped_column(Integer, default=0)
+    transaction_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    __table_args__ = (UniqueConstraint("user_id", "fingerprint", name="uq_inbox_user_fp"),)
+
+
+class IngestEvent(Base):
+    """Audit trail for the phone link, so a user can spot misuse of a leaked key. Holds no message text."""
+    __tablename__ = "ingest_events"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[Optional[int]] = mapped_column(Integer, index=True, nullable=True)   # null when the key was unknown
+    at: Mapped[str] = mapped_column(String(40), index=True)
+    outcome: Mapped[str] = mapped_column(String(24))        # accepted | duplicate | unreadable | bad_signature | unknown_key | rate_limited | too_large
+    detail: Mapped[Optional[str]] = mapped_column(String(80), default="")
+    ip: Mapped[Optional[str]] = mapped_column(String(64), default="")
+
+    def dict(self):
+        return {"at": self.at, "outcome": self.outcome, "detail": self.detail or "", "ip": self.ip or ""}
 
 
 class Goal(Base):

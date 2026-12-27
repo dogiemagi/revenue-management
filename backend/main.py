@@ -1,13 +1,14 @@
 """FinFlow API (FastAPI). Run: uvicorn backend.main:app  — also serves the HTML/JS frontend from /public."""
 import csv
 import html
+import json
 import re
 import io
 import os
 from pathlib import Path
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,11 +18,13 @@ from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from . import coach as coach_mod
+from . import statements
+from . import inbox as inbox_mod
 from . import services as svc
 from .importer import parse_messages
 from .calc import calculate
-from .models import Category, Challenge, Family, Goal, Holding, Payslip, SessionLocal, Transaction, User, init_db
-from .schemas import (CATS, CategoryIn, ChallengeIn, CoachIn, FamilyCreate, FamilyJoin, GoalIn, HoldingBulk, HoldingIn, HoldingPatch, LoginIn, PayslipIn, ProfileIn,
+from .models import Category, Challenge, Family, Goal, Holding, InboxItem, Payslip, SessionLocal, Transaction, User, init_db
+from .schemas import (CATS, CategoryIn, ChallengeIn, CoachIn, FamilyCreate, InboxSaveIn, FamilyJoin, GoalIn, HoldingBulk, HoldingIn, HoldingPatch, LoginIn, PayslipIn, ProfileIn,
                       ImportIn, RegisterIn, SettingsIn, TxBulk, TxIn)
 from .security import check_pw, hash_pw, limited, make_token, read_token, SESSION_DAYS
 
@@ -81,6 +84,18 @@ async def validation_error(_: Request, exc: RequestValidationError):
 
 @app.middleware("http")
 async def security_headers(request: Request, call_next):
+    limit = None
+    if request.url.path == "/api/import/statement":
+        limit = statements.MAX_BYTES + 512 * 1024
+    elif request.url.path.startswith("/api/ingest/"):
+        limit = inbox_mod.MAX_BODY_BYTES
+    if limit is not None:
+        try:
+            too_big = int(request.headers.get("content-length") or 0) > limit
+        except ValueError:
+            too_big = True
+        if too_big:
+            return JSONResponse({"error": "That message or file is too large.", "code": "too_large"}, status_code=413)
     resp = await call_next(request)
     p = request.url.path
     resp.headers["Cache-Control"] = "no-store" if p.startswith(("/api", "/print")) else "no-cache"
@@ -168,6 +183,8 @@ def put_settings(body: SettingsIn, user: User = Depends(current_user), db: Sessi
         s["cash"] = body.cash
     if body.onboarded is not None:
         s["onboarded"] = body.onboarded
+    if body.auto_save is not None:
+        s["auto_save"] = body.auto_save
     if body.alloc:
         s["alloc"] = body.alloc.model_dump()
     if body.growth:
@@ -287,26 +304,145 @@ app.delete("/api/categories/{id_}", tags=["spending"])(_delete(Category))
 
 
 # ---------- smart import (paste bank / UPI SMS text, review, then save through /api/transactions/bulk) ----------
+def _enrich_import(db: Session, user: User, res: dict) -> dict:
+    return inbox_mod.enrich(db, user, res)
+
 @app.post("/api/import/parse", tags=["spending"])
 def import_parse(body: ImportIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
     custom = [c.name for c in db.scalars(select(Category).where(Category.user_id == user.id))]
-    res = parse_messages(body.text, custom)               # the pasted text is parsed in memory only; it is never stored or logged
-    dates = {i["date"] for i in res["items"]}
-    existing = set()
-    if dates:
-        existing = {(t.date, round(t.amount, 2), t.kind) for t in db.scalars(select(Transaction).where(Transaction.user_id == user.id, Transaction.date.in_(dates)))}
-    # learn from the user's own history: a merchant they already categorised keeps that category (beats keyword guesses)
-    allowed, history = allowed_categories(db, user), {}
-    for desc, cat in db.execute(select(Transaction.description, Transaction.cat).where(Transaction.user_id == user.id, Transaction.kind == "expense")
-                                .order_by(Transaction.date.desc(), Transaction.id.desc()).limit(1500)):
-        history.setdefault(desc.strip().lower(), cat)
-    for i in res["items"]:
-        i["duplicate"] = (i["date"], i["amount"], i["kind"]) in existing
-        learned = history.get(i["desc"].strip().lower())
-        if i["kind"] == "expense" and learned in allowed:
-            i["cat"], i["learned"] = learned, True
-    return res
+    return _enrich_import(db, user, parse_messages(body.text, custom))    # parsed in memory; the pasted text is never stored or logged
 
+
+@app.post("/api/import/statement", tags=["spending"])
+def import_statement(file: UploadFile = File(...), password: str = Form("", max_length=200), user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Bank statement (CSV, Excel or PDF, password-protected files supported). The file and the password are used once,
+    in this request only: never saved, never logged, never echoed back."""
+    if limited(str(user.id), "stmt", 20, 3600):
+        raise bad("Too many uploads. Please try again later.", 429)
+    data = file.file.read(statements.MAX_BYTES + 1)
+    custom = [c.name for c in db.scalars(select(Category).where(Category.user_id == user.id))]
+    try:
+        res = statements.parse_statement(file.filename or "", data, password, custom)
+    except statements.StatementError as e:
+        return JSONResponse({"error": str(e), "code": e.code}, status_code=422 if e.code in ("password_required", "wrong_password") else 400)
+    return _enrich_import(db, user, res)
+
+# ---------- hands-free import: private phone link + Incoming inbox ----------
+@app.post("/api/import/token", tags=["import"])
+def create_import_key(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    key = inbox_mod.create_key(db, user)            # shown once; the app only keeps its hash
+    return {"path": f"/api/ingest/{key}"}
+
+
+@app.delete("/api/import/token", tags=["import"])
+def revoke_import_key(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    inbox_mod.revoke_key(db, user)
+    return {"ok": True}
+
+
+def _ingest_key(request: Request, path_key: str = "") -> str:
+    """Prefer the key in a header; fall back to the path for forwarder apps that cannot send headers.
+    A key in the URL ends up in access logs and anything the URL is pasted into, so the header is the safer route."""
+    auth = request.headers.get("authorization", "")
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return request.headers.get("x-ingest-key", "").strip() or path_key
+
+
+async def _ingest(request: Request, db: Session, path_key: str = ""):
+    ip = ip_of(request)
+    key = _ingest_key(request, path_key)
+    user = inbox_mod.user_for_key(db, key)
+    if user is None:
+        inbox_mod.log_event(db, None, "unknown_key", "", ip)
+        raise HTTPException(404, "Not found")          # same answer for every bad key, so accounts cannot be probed
+    if limited(str(user.id), "ingest", inbox_mod.INGEST_PER_MINUTE, 60):
+        inbox_mod.log_event(db, user.id, "rate_limited", "", ip)
+        raise bad("Too many messages. Please slow down.", 429)
+    ctype = (request.headers.get("content-type") or "text/plain").split(";")[0].strip().lower()
+    if ctype not in ("text/plain", "application/json", "application/x-www-form-urlencoded", ""):
+        inbox_mod.log_event(db, user.id, "bad_request", "unsupported content type", ip)
+        raise HTTPException(415, "Unsupported media type")
+    raw = await request.body()
+    if len(raw) > inbox_mod.MAX_BODY_BYTES:
+        inbox_mod.log_event(db, user.id, "too_large", "", ip)
+        raise HTTPException(413, "Too large")
+    signature = request.headers.get("x-signature", "")
+    if signature and not inbox_mod.verify_signature(key, raw, signature):
+        inbox_mod.log_event(db, user.id, "bad_signature", "", ip)   # a wrong signature is never accepted
+        raise HTTPException(401, "Bad signature")
+    if ctype == "application/json":
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            inbox_mod.log_event(db, user.id, "bad_request", "invalid JSON", ip)
+            raise bad("Invalid JSON")
+        message = str((data or {}).get("message") or (data or {}).get("text") or "") if isinstance(data, dict) else ""
+    else:
+        message = raw.decode("utf-8", "replace")
+    stats = inbox_mod.ingest(db, user, message)
+    outcome = "accepted" if stats["received"] else ("duplicate" if stats["duplicates"] else "unreadable")
+    inbox_mod.log_event(db, user.id, outcome, stats.get("reason", "")[:80], ip)
+    return stats
+
+
+@app.post("/api/ingest", tags=["import"])
+async def ingest_header(request: Request, db: Session = Depends(get_db)):
+    """Preferred: the key travels in an Authorization: Bearer header, not in the URL.
+    Body: the message as plain text, or JSON {"message": "..."}. Message text is never logged."""
+    return await _ingest(request, db)
+
+
+@app.post("/api/ingest/{key}", tags=["import"])
+async def ingest_sms(key: str, request: Request, db: Session = Depends(get_db)):
+    """Fallback for forwarder apps that cannot send headers."""
+    return await _ingest(request, db, key)
+
+
+@app.get("/api/inbox", tags=["import"])
+def get_inbox(user: User = Depends(current_user), db: Session = Depends(get_db)):
+    return inbox_mod.list_items(db, user)
+
+
+@app.post("/api/inbox/{id_}/save", tags=["import"])
+def inbox_save(id_: int, body: InboxSaveIn, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row = _owned(db, InboxItem, id_, user)
+    if not row or row.status != "pending":
+        raise bad("Not found", 404)
+    cat = body.cat or row.cat
+    if cat not in inbox_mod.allowed_categories(db, user):
+        raise bad("Invalid category")
+    t = Transaction(user_id=user.id, date=body.date or row.date, description=(body.desc or row.description)[:120], cat=cat,
+                    amount=body.amount or row.amount, kind=body.kind or row.kind)
+    db.add(t)
+    db.flush()
+    row.status, row.transaction_id, row.raw = "saved", t.id, ""
+    db.commit()
+    return {"transaction": t.dict()}
+
+
+@app.post("/api/inbox/{id_}/dismiss", tags=["import"])
+def inbox_dismiss(id_: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    row = _owned(db, InboxItem, id_, user)
+    if not row or row.status != "pending":
+        raise bad("Not found", 404)
+    row.status, row.raw = "dismissed", ""
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/inbox/{id_}/undo", tags=["import"])
+def inbox_undo(id_: int, user: User = Depends(current_user), db: Session = Depends(get_db)):
+    """Reverses an automatic save: removes the transaction and puts the message back in the inbox for review."""
+    row = _owned(db, InboxItem, id_, user)
+    if not row or row.status != "auto_saved":
+        raise bad("Not found", 404)
+    t = _owned(db, Transaction, row.transaction_id, user) if row.transaction_id else None
+    if t:
+        db.delete(t)
+    row.status, row.transaction_id = "pending", None
+    db.commit()
+    return {"ok": True}
 
 # ---------- challenges ----------
 def _challenge_fields(body: ChallengeIn, db: Session, user: User) -> dict:
