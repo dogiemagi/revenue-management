@@ -20,7 +20,7 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
 from .importer import parse_messages
@@ -29,6 +29,8 @@ from .schemas import CATS
 from .services import get_settings
 
 MAX_BODY_BYTES = 8 * 1024          # one bank SMS is well under this
+BAD_KEYS_PER_MINUTE = 60           # across all callers; past this, bad keys get 429 instead of 404
+MAX_EVENTS_PER_USER = 200          # the activity log keeps only the newest entries
 INGEST_PER_MINUTE = 60             # a phone forwarding real bank SMS sends far fewer than this
 AUTO_MAX_AMOUNT = 20000.0          # larger amounts always wait for a tap
 RAW_RETENTION = timedelta(days=30)
@@ -61,6 +63,11 @@ def verify_signature(key: str, body: bytes, signature: str) -> bool:
 
 def log_event(db: Session, user_id, outcome: str, detail: str = "", ip: str = "") -> None:
     db.add(IngestEvent(user_id=user_id, at=_now().isoformat(), outcome=outcome, detail=detail[:80], ip=(ip or "")[:64]))
+    db.flush()
+    oldest_kept = db.scalar(select(IngestEvent.id).where(IngestEvent.user_id == user_id)
+                            .order_by(IngestEvent.id.desc()).offset(MAX_EVENTS_PER_USER - 1).limit(1))
+    if oldest_kept is not None:
+        db.execute(delete(IngestEvent).where(IngestEvent.user_id == user_id, IngestEvent.id < oldest_kept))
     db.commit()
 
 
@@ -97,7 +104,7 @@ def revoke_key(db: Session, user: User) -> None:
 
 
 def user_for_key(db: Session, key: str) -> Optional[User]:
-    if not key or len(key) > 120:
+    if not key.startswith(KEY_PREFIX) or len(key) > 120:      # obvious junk never reaches the database
         return None
     row = db.scalar(select(ImportToken).where(ImportToken.token_hash == _sha(key)))
     return db.get(User, row.user_id) if row else None

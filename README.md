@@ -25,7 +25,7 @@ python -m venv .venv
 ```
 Open http://localhost:3000 · interactive API docs at http://localhost:3000/docs
 
-Tests (121, throwaway database): `.venv\Scripts\python -m pytest -q`
+Tests (125, throwaway database): `.venv\Scripts\python -m pytest -q`
 
 Env vars: `DATABASE_URL`, `DB_FILE`, `SECRET` (cookie signing key; otherwise generated in `data/secret.key`), `COOKIE_SECURE=1` (behind HTTPS), `ANTHROPIC_API_KEY` (optional, enables the AI coach), `COACH_MODEL` (optional, default `claude-opus-5-5`).
 

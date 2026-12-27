@@ -354,10 +354,14 @@ async def _ingest(request: Request, db: Session, path_key: str = ""):
     key = _ingest_key(request, path_key)
     user = inbox_mod.user_for_key(db, key)
     if user is None:
-        inbox_mod.log_event(db, None, "unknown_key", "", ip)
+        # Nothing is written for a bad key, or a stranger could fill the database. The budget is global, not
+        # per IP, because the caller controls X-Forwarded-For. Valid keys are checked first, so never affected.
+        if limited("", "badkey", inbox_mod.BAD_KEYS_PER_MINUTE, 60):
+            raise bad("Too many attempts. Please slow down.", 429)
         raise HTTPException(404, "Not found")          # same answer for every bad key, so accounts cannot be probed
     if limited(str(user.id), "ingest", inbox_mod.INGEST_PER_MINUTE, 60):
-        inbox_mod.log_event(db, user.id, "rate_limited", "", ip)
+        if not limited(str(user.id), "ingest_limit_logged", 1, 60):    # one row a minute, not one per request
+            inbox_mod.log_event(db, user.id, "rate_limited", "", ip)
         raise bad("Too many messages. Please slow down.", 429)
     ctype = (request.headers.get("content-type") or "text/plain").split(";")[0].strip().lower()
     if ctype not in ("text/plain", "application/json", "application/x-www-form-urlencoded", ""):

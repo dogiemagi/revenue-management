@@ -120,3 +120,49 @@ def test_a_rejected_key_does_not_appear_in_another_users_activity(make_client, a
     other.post("/api/register", json={"name": "Other", "email": "other-sec@x.com", "password": PW})
     post(make_client, sms(), {"Authorization": "Bearer ffk_someone-elses-bad-key"})
     assert other.get("/api/inbox").json()["events"] == []
+
+
+def _event_rows():
+    from sqlalchemy import func, select
+    from backend.models import IngestEvent, SessionLocal
+    with SessionLocal() as db:
+        return db.scalar(select(func.count(IngestEvent.id)))
+
+
+def test_bad_keys_write_nothing_are_limited_and_never_block_a_valid_key(make_client, key):
+    from backend.security import _hits
+    _hits.clear()
+    before = _event_rows()
+    codes = [post(make_client, sms(), {"Authorization": f"Bearer ffk_bad{i}", "X-Forwarded-For": f"10.0.0.{i}"}).status_code
+             for i in range(65)]
+    assert codes[:60] == [404] * 60 and codes[60:] == [429] * 5
+    assert _event_rows() == before
+    assert post(make_client, sms(), {"Authorization": f"Bearer {key}"}).status_code == 200
+
+
+def test_flood_with_a_valid_key_logs_the_limit_once(make_client, acct, key, monkeypatch):
+    from backend import inbox
+    from backend.security import _hits
+    _hits.clear()
+    monkeypatch.setattr(inbox, "INGEST_PER_MINUTE", 2)
+    before = _event_rows()
+    codes = [post(make_client, sms(), {"Authorization": f"Bearer {key}"}).status_code for _ in range(8)]
+    assert codes == [200, 200] + [429] * 6
+    assert _event_rows() == before + 3          # two accepted, one note about the limit
+
+
+def test_activity_log_keeps_only_the_newest_entries(acct, monkeypatch):
+    from backend import inbox
+    from backend.models import SessionLocal
+    monkeypatch.setattr(inbox, "MAX_EVENTS_PER_USER", 5)
+    uid = acct.get("/api/state").json()["user"]["id"]
+    with SessionLocal() as db:
+        for i in range(12):
+            inbox.log_event(db, uid, "accepted", f"n{i}")
+    assert [e["detail"] for e in acct.get("/api/inbox").json()["events"]] == ["n11", "n10", "n9", "n8", "n7"]
+
+
+def test_rate_limiter_memory_stays_bounded():
+    from backend.security import _hits, limited
+    assert [limited("ip", "membound", 3, 60) for _ in range(50)] == [False] * 3 + [True] * 47
+    assert len(_hits["memboundip"]) == 4

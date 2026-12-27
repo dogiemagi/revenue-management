@@ -63,5 +63,6 @@ _hits: dict[str, list[float]] = defaultdict(list)
 def limited(ip: str, key: str, max_hits: int, window_s: float) -> bool:
     now = time.time()
     k = key + ip
-    _hits[k] = [t for t in _hits[k] if now - t < window_s] + [now]
+    # the newest max_hits + 1 are enough to decide, so a flood cannot grow the list
+    _hits[k] = ([t for t in _hits[k] if now - t < window_s] + [now])[-(max_hits + 1):]
     return len(_hits[k]) > max_hits
